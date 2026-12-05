@@ -7,6 +7,6 @@
   },
   "devDependencies": {
     "@thecomputerplumbers/expoflare-updates": "workspace:*",
-    "wrangler": "^4.145.0"
+    "wrangler": "^4.171.0"
   }
 }

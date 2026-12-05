@@ -11,8 +11,8 @@
     "test:e2e": "pnpm build && node scripts/e2e.mjs && node scripts/e2e-updates.mjs"
   },
   "devDependencies": {
-    "oxfmt": "^0.71.0",
-    "oxlint": "^1.86.0"
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0"
   },
   "packageManager": "pnpm@12.5.1",
   "engines": {
