@@ -1,10 +1,40 @@
 // Expo code signing: RSASSA-PKCS1-v1_5 with SHA-256 over the exact bytes of
 // the manifest or directive part, sent back as a structured-field dictionary.
 
+const encoder = new TextEncoder()
 const keys = new Map<string, Promise<CryptoKey>>()
+const signatureCache = new Map<string, Promise<string>>()
+const MAX_SIGNATURE_CACHE = 128
 
 /** Signs `body` and returns the value for the part's `expo-signature` header. */
-export async function signatureHeader(
+export function signatureHeader(
+  body: string,
+  privateKeyPem: string,
+  keyId: string
+): Promise<string> {
+  const cacheKey = `${keyId}\0${privateKeyPem}\0${body}`
+  const cached = signatureCache.get(cacheKey)
+  if (cached) {
+    // Refresh recency for LRU behavior.
+    signatureCache.delete(cacheKey)
+    signatureCache.set(cacheKey, cached)
+    return cached
+  }
+  const pending = computeSignatureHeader(body, privateKeyPem, keyId).catch(
+    (err) => {
+      signatureCache.delete(cacheKey)
+      throw err
+    }
+  )
+  signatureCache.set(cacheKey, pending)
+  if (signatureCache.size > MAX_SIGNATURE_CACHE) {
+    const oldest = signatureCache.keys().next().value
+    if (oldest !== undefined) signatureCache.delete(oldest)
+  }
+  return pending
+}
+
+async function computeSignatureHeader(
   body: string,
   privateKeyPem: string,
   keyId: string
@@ -13,7 +43,7 @@ export async function signatureHeader(
   const signature = await crypto.subtle.sign(
     "RSASSA-PKCS1-v1_5",
     key,
-    new TextEncoder().encode(body)
+    encoder.encode(body)
   )
   return `sig="${toBase64(new Uint8Array(signature))}", keyid="${keyId}"`
 }
@@ -21,13 +51,18 @@ export async function signatureHeader(
 function importPrivateKey(pem: string): Promise<CryptoKey> {
   let key = keys.get(pem)
   if (!key) {
-    key = crypto.subtle.importKey(
-      "pkcs8",
-      pkcs8FromPem(pem),
-      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-      false,
-      ["sign"]
-    )
+    key = crypto.subtle
+      .importKey(
+        "pkcs8",
+        pkcs8FromPem(pem),
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+        false,
+        ["sign"]
+      )
+      .catch((err) => {
+        keys.delete(pem)
+        throw err
+      })
     keys.set(pem, key)
   }
   return key
@@ -91,8 +126,14 @@ function fromBase64(value: string): Uint8Array<ArrayBuffer> {
 }
 
 function toBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000
+  if (bytes.length <= CHUNK) {
+    return btoa(String.fromCharCode(...bytes))
+  }
   let binary = ""
-  for (const byte of bytes) binary += String.fromCharCode(byte)
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK))
+  }
   return btoa(binary)
 }
 

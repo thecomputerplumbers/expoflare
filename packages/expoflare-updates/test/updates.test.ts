@@ -12,7 +12,7 @@ import {
   type UpdatesHandlerOptions,
   type UpdatesStorage,
 } from "../src/index.ts"
-import { publish, rollback, status } from "../src/publish.ts"
+import { publish, publishMany, rollback, status } from "../src/publish.ts"
 
 const BASE = "https://app.example/updates"
 const TOKEN = "publish-secret"
@@ -544,4 +544,182 @@ test("accepts escaped newline PEM signing keys and retries transient asset uploa
       .update(part.body)
       .verify(publicKey, sig, "base64")
   )
+})
+
+test("batches missing asset checks, falls back to HEAD on older servers, and deduplicates across platforms", async () => {
+  const dist = mkdtempSync(path.join(tmpdir(), "expoflare-multi-"))
+  const files: Record<string, string> = {
+    "metadata.json": JSON.stringify({
+      version: 0,
+      bundler: "metro",
+      fileMetadata: {
+        ios: {
+          bundle: "_expo/static/js/ios/entry.hbc",
+          assets: [{ path: "assets/shared", ext: "png" }],
+        },
+        android: {
+          bundle: "_expo/static/js/android/entry.hbc",
+          assets: [{ path: "assets/shared", ext: "png" }],
+        },
+      },
+    }),
+    "_expo/static/js/ios/entry.hbc": "ios bundle",
+    "_expo/static/js/android/entry.hbc": "android bundle",
+    "assets/shared": "shared image bytes",
+  }
+  for (const [name, contents] of Object.entries(files)) {
+    const file = path.join(dist, name)
+    mkdirSync(path.dirname(file), { recursive: true })
+    writeFileSync(file, contents)
+  }
+
+  const { send, storage } = server()
+  const methods: string[] = []
+  const trackedFetch: typeof fetch = (input, init) => {
+    const req = new Request(input, init)
+    methods.push(`${req.method} ${new URL(req.url).pathname}`)
+    return send(req)
+  }
+
+  const updates = await publishMany({
+    url: BASE,
+    token: TOKEN,
+    fetch: trackedFetch,
+    platforms: ["ios", "android"],
+    channel: "production",
+    runtimeVersion: "1.0.0",
+    distDir: dist,
+    skipExport: true,
+    expoConfig: { name: "Multi", slug: "multi" },
+  })
+
+  assert.equal(updates.length, 2)
+  assert.equal(
+    methods.filter((m) => m === "POST /updates/assets/missing").length,
+    1,
+    "uses a single batch missing-assets check for all platforms"
+  )
+  assert.equal(
+    methods.filter((m) => m.startsWith("HEAD ")).length,
+    0,
+    "skips per-asset HEAD round-trips when batch endpoint is available"
+  )
+  assert.equal(
+    methods.filter((m) => m.startsWith("PUT /updates/assets/")).length,
+    3,
+    "uploads shared asset only once across ios and android"
+  )
+  assert.equal(
+    [...storage.entries.keys()].filter((k) => k.startsWith("assets/")).length,
+    3
+  )
+
+  // Verify fallback to HEAD when an older Worker returns 404 on /assets/missing.
+  const fallbackMethods: string[] = []
+  const legacyFetch: typeof fetch = (input, init) => {
+    const req = new Request(input, init)
+    const pathname = new URL(req.url).pathname
+    fallbackMethods.push(`${req.method} ${pathname}`)
+    if (req.method === "POST" && pathname === "/updates/assets/missing") {
+      return Promise.resolve(new Response("Not found", { status: 404 }))
+    }
+    return send(req)
+  }
+
+  await publishMany({
+    url: BASE,
+    token: TOKEN,
+    fetch: legacyFetch,
+    platforms: ["ios", "android"],
+    channel: "production",
+    runtimeVersion: "1.0.0",
+    distDir: dist,
+    skipExport: true,
+    expoConfig: { name: "Multi", slug: "multi" },
+  })
+  assert.equal(
+    fallbackMethods.filter((m) => m.startsWith("HEAD /updates/assets/")).length,
+    3,
+    "falls back to deduplicated HEAD checks on 404"
+  )
+  assert.equal(
+    fallbackMethods.filter((m) => m.startsWith("PUT /updates/assets/")).length,
+    0,
+    "uploads nothing when all assets already exist"
+  )
+})
+
+test("serves 304 Not Modified on matching If-None-Match and uses edge cache when available", async () => {
+  const storage = memoryStorage()
+  let storageGets = 0
+  const countedStorage: UpdatesStorage = {
+    async get(key) {
+      storageGets++
+      return storage.get(key)
+    },
+    put: (key, value, opts) => storage.put(key, value, opts),
+    has: (key) => storage.has!(key),
+  }
+  const handler = createUpdatesHandler({
+    storage: countedStorage,
+    publishToken: TOKEN,
+  })
+  const send: typeof fetch = (input, init) =>
+    handler(new Request(input, init), undefined)
+
+  await publish({
+    url: BASE,
+    token: TOKEN,
+    fetch: send,
+    platform: "ios",
+    channel: "production",
+    runtimeVersion: "1.0.0",
+    distDir: exportDir(),
+    skipExport: true,
+    expoConfig: {},
+  })
+
+  const hash = sha256(BUNDLE, "base64url")
+  const assetUrl = `${BASE}/assets/${hash}`
+
+  // Mock Cloudflare Workers `caches.default`.
+  const cacheStore = new Map<string, Response>()
+  const waitUntilPromises: Promise<unknown>[] = []
+  const prevCaches = (globalThis as { caches?: unknown }).caches
+  ;(globalThis as { caches?: unknown }).caches = {
+    default: {
+      async match(req: Request) {
+        return cacheStore.get(req.url)?.clone()
+      },
+      async put(req: Request, res: Response) {
+        cacheStore.set(req.url, res.clone())
+      },
+    },
+  }
+
+  try {
+    storageGets = 0
+    const first = await handler(new Request(assetUrl), undefined, {
+      waitUntil: (p: Promise<unknown>) => waitUntilPromises.push(p),
+    })
+    assert.equal(first.status, 200)
+    assert.equal(await first.text(), BUNDLE)
+    assert.equal(storageGets, 1)
+    await Promise.all(waitUntilPromises)
+    assert.equal(cacheStore.size, 1, "populates caches.default via waitUntil")
+
+    const second = await handler(new Request(assetUrl), undefined)
+    assert.equal(second.status, 200)
+    assert.equal(await second.text(), BUNDLE)
+    assert.equal(storageGets, 1, "serves repeat asset download from edge cache")
+
+    const notModified = await handler(
+      new Request(assetUrl, { headers: { "if-none-match": `"${hash}"` } }),
+      undefined
+    )
+    assert.equal(notModified.status, 304)
+    assert.equal(storageGets, 1, "304 short-circuits before storage")
+  } finally {
+    ;(globalThis as { caches?: unknown }).caches = prevCaches
+  }
 })
