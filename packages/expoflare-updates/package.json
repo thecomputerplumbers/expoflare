@@ -1,6 +1,6 @@
 {
   "name": "@thecomputerplumbers/expoflare-updates",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Self-hosted Expo over-the-air updates on your own Cloudflare Worker: a mountable Expo Updates protocol handler, pluggable storage (R2, KV), and a publish CLI.",
   "license": "MIT",
   "type": "module",
