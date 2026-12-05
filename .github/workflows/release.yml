@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release-please:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       contents: write
       pull-requests: write
@@ -41,12 +41,12 @@ jobs:
   publish:
     needs: release-please
     if: needs.release-please.outputs.expoflare == 'true' || needs.release-please.outputs.expoflare-updates == 'true' || inputs.publish
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     permissions:
       contents: read
       id-token: write # npm trusted publishing (OIDC) and provenance
     steps:
-      - uses: actions/checkout@v7
+      - uses: useblacksmith/checkout@v1
       - uses: jdx/mise-action@v4
       - run: pnpm install --frozen-lockfile
       - run: mise run check
