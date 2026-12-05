@@ -61,7 +61,20 @@ interface Context {
   signingKeyId: string
   defaultChannel: string
   assetBaseUrl: string
+  ctx: unknown
 }
+
+const encoder = new TextEncoder()
+const NO_UPDATE_BODY = JSON.stringify({ type: "noUpdateAvailable" })
+const EXTENSIONS_PART: MultipartPart = {
+  name: "extensions",
+  body: JSON.stringify({ assetRequestHeaders: {} }),
+}
+const MAX_MANIFEST_CACHE = 64
+const manifestCache = new Map<string, string>()
+const secretDigestCache = new Map<string, Promise<Uint8Array>>()
+const MISSING_BATCH_CONCURRENCY = 24
+const MAX_MISSING_HASHES = 2000
 
 /**
  * Creates a request handler for the Expo Updates protocol. Mount it at
@@ -73,7 +86,7 @@ export function createUpdatesHandler<Env = unknown>(
 ): UpdatesHandler<Env> {
   const basePath = (options.basePath ?? "/updates").replace(/\/+$/, "")
 
-  return async (request, env) => {
+  return async (request, env, ctx) => {
     const url = new URL(request.url)
     if (!url.pathname.startsWith(`${basePath}/`)) return error(404, "Not found")
     const route = url.pathname.slice(basePath.length + 1)
@@ -90,6 +103,7 @@ export function createUpdatesHandler<Env = unknown>(
       assetBaseUrl: (
         options.assetBaseUrl ?? `${url.origin}${basePath}/assets`
       ).replace(/\/+$/, ""),
+      ctx,
     }
 
     try {
@@ -110,6 +124,11 @@ async function dispatch(route: string, cx: Context): Promise<Response> {
   if (route === "status" && method === "GET" && cx.publishToken) {
     await authorize(cx)
     return serveStatus(cx)
+  }
+
+  if (route === "assets/missing" && method === "POST" && cx.publishToken) {
+    await authorize(cx)
+    return checkMissingAssets(cx)
   }
 
   if (route.startsWith("assets/")) {
@@ -171,40 +190,51 @@ async function serveManifest(cx: Context): Promise<Response> {
     // Directives are protocol v1 only.
     if (protocolVersion === 0) return nothingToServe(protocolVersion)
     const embeddedId = request.headers.get("expo-embedded-update-id")
-    const directive =
+    const directiveBody =
       embeddedId && embeddedId === currentId
-        ? { type: "noUpdateAvailable" }
-        : {
+        ? NO_UPDATE_BODY
+        : JSON.stringify({
             type: "rollBackToEmbedded",
             parameters: { commitTime: pointer.commitTime },
-          }
+          })
     return multipartResponse(
-      [await signed("directive", JSON.stringify(directive), cx)],
+      [await signed("directive", directiveBody, cx)],
       protocolVersion
     )
   }
 
   if (protocolVersion === 1 && currentId === pointer.update.id) {
     return multipartResponse(
-      [
-        await signed(
-          "directive",
-          JSON.stringify({ type: "noUpdateAvailable" }),
-          cx
-        ),
-      ],
+      [await signed("directive", NO_UPDATE_BODY, cx)],
       protocolVersion
     )
   }
 
-  const manifest = JSON.stringify(manifestBody(pointer.update, cx.assetBaseUrl))
+  const manifest = serializedManifest(pointer.update, cx.assetBaseUrl)
   return multipartResponse(
-    [
-      await signed("manifest", manifest, cx),
-      { name: "extensions", body: JSON.stringify({ assetRequestHeaders: {} }) },
-    ],
+    [await signed("manifest", manifest, cx), EXTENSIONS_PART],
     protocolVersion
   )
+}
+
+function serializedManifest(
+  update: UpdateRecord,
+  assetBaseUrl: string
+): string {
+  const cacheKey = `${update.id}\0${assetBaseUrl}`
+  const cached = manifestCache.get(cacheKey)
+  if (cached) {
+    manifestCache.delete(cacheKey)
+    manifestCache.set(cacheKey, cached)
+    return cached
+  }
+  const serialized = JSON.stringify(manifestBody(update, assetBaseUrl))
+  manifestCache.set(cacheKey, serialized)
+  if (manifestCache.size > MAX_MANIFEST_CACHE) {
+    const oldest = manifestCache.keys().next().value
+    if (oldest !== undefined) manifestCache.delete(oldest)
+  }
+  return serialized
 }
 
 /** v1 clients take a 204 as "no update"; v0 clients expect a manifest or an error. */
@@ -257,17 +287,109 @@ async function serveStatus(cx: Context): Promise<Response> {
   return json(200, { channel, runtimeVersion, platform, current })
 }
 
+async function checkMissingAssets(cx: Context): Promise<Response> {
+  const input = await readBody(cx.request)
+  if (!Array.isArray(input.hashes)) {
+    throw error(400, "hashes must be an array of asset hashes.")
+  }
+  if (input.hashes.length > MAX_MISSING_HASHES) {
+    throw error(400, `At most ${MAX_MISSING_HASHES} hashes per request.`)
+  }
+  const unique: string[] = []
+  const seen = new Set<string>()
+  for (const candidate of input.hashes) {
+    if (typeof candidate !== "string" || !ASSET_HASH.test(candidate)) {
+      throw error(400, "Each hash must be a valid asset hash.")
+    }
+    if (!seen.has(candidate)) {
+      seen.add(candidate)
+      unique.push(candidate)
+    }
+  }
+
+  const missing: string[] = []
+  let index = 0
+  const workers = Math.min(MISSING_BATCH_CONCURRENCY, unique.length)
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (index < unique.length) {
+        const hash = unique[index++]!
+        if (!(await hasObject(cx.storage, assetKey(hash)))) {
+          missing.push(hash)
+        }
+      }
+    })
+  )
+  return json(200, { missing })
+}
+
 async function serveAsset(hash: string, cx: Context): Promise<Response> {
+  const etag = `"${hash}"`
+  const ifNoneMatch = cx.request.headers.get("if-none-match")
+  if (ifNoneMatch && matchesEtag(ifNoneMatch, etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        "cache-control": "public, max-age=31536000, immutable",
+        etag,
+      },
+    })
+  }
+
+  const cache = edgeCache()
+  const cacheKey = cache ? new Request(cx.url.href, { method: "GET" }) : null
+  if (cache && cacheKey) {
+    const cached = await cache.match(cacheKey)
+    if (cached) return cached
+  }
+
   const object = await cx.storage.get(assetKey(hash))
   if (!object) throw error(404, "Not found")
-  return new Response(object.body, {
+  const response = new Response(object.body, {
     headers: {
       "content-type": object.contentType ?? "application/octet-stream",
       // Content-addressed, so it never changes.
       "cache-control": "public, max-age=31536000, immutable",
-      etag: `"${hash}"`,
+      etag,
     },
   })
+
+  if (cache && cacheKey) {
+    runInBackground(cx.ctx, cache.put(cacheKey, response.clone()))
+  }
+  return response
+}
+
+function matchesEtag(header: string, etag: string): boolean {
+  if (header.trim() === "*") return true
+  for (const part of header.split(",")) {
+    const trimmed = part.trim()
+    if (trimmed === etag || trimmed === `W/${etag}`) return true
+  }
+  return false
+}
+
+interface EdgeCacheLike {
+  match(request: Request): Promise<Response | undefined>
+  put(request: Request, response: Response): Promise<void>
+}
+
+function edgeCache(): EdgeCacheLike | null {
+  const maybeCaches = (globalThis as { caches?: { default?: EdgeCacheLike } })
+    .caches
+  return maybeCaches?.default ?? null
+}
+
+function runInBackground(ctx: unknown, promise: Promise<unknown>) {
+  const safe = promise.catch(() => {})
+  if (
+    typeof ctx === "object" &&
+    ctx !== null &&
+    "waitUntil" in ctx &&
+    typeof (ctx as { waitUntil?: unknown }).waitUntil === "function"
+  ) {
+    ;(ctx as { waitUntil(p: Promise<unknown>): void }).waitUntil(safe)
+  }
 }
 
 async function uploadAsset(hash: string, cx: Context): Promise<Response> {
@@ -289,7 +411,11 @@ async function publishUpdate(cx: Context): Promise<Response> {
   const platform = parsePlatform(input.platform)
   const channel = parseName(input.channel, "channel")
   const launchAsset = parseAsset(input.launchAsset)
-  if (!(await hasObject(cx.storage, assetKey(launchAsset.hash)))) {
+  const [launchExists, createdAt] = await Promise.all([
+    hasObject(cx.storage, assetKey(launchAsset.hash)),
+    nextCommitTime(cx, channel, runtimeVersion, platform),
+  ])
+  if (!launchExists) {
     throw error(
       400,
       `Launch asset ${launchAsset.hash} must be uploaded before publishing.`
@@ -297,7 +423,7 @@ async function publishUpdate(cx: Context): Promise<Response> {
   }
   const update: UpdateRecord = {
     id: crypto.randomUUID(),
-    createdAt: await nextCommitTime(cx, channel, runtimeVersion, platform),
+    createdAt,
     runtimeVersion,
     platform,
     channel,
@@ -407,15 +533,31 @@ async function authorize(cx: Context) {
   }
 }
 
+function cachedDigest(secret: string): Promise<Uint8Array> {
+  let pending = secretDigestCache.get(secret)
+  if (!pending) {
+    pending = crypto.subtle
+      .digest("SHA-256", encoder.encode(secret))
+      .then((buf) => new Uint8Array(buf))
+    secretDigestCache.set(secret, pending)
+    if (secretDigestCache.size > 16) {
+      const oldest = secretDigestCache.keys().next().value
+      if (oldest !== undefined) secretDigestCache.delete(oldest)
+    }
+  }
+  return pending
+}
+
 /** Compares digests so the time taken doesn't depend on where they differ. */
-async function sameSecret(a: string, b: string): Promise<boolean> {
-  const encoder = new TextEncoder()
-  const [x, y] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(a)),
-    crypto.subtle.digest("SHA-256", encoder.encode(b)),
+async function sameSecret(
+  candidate: string,
+  expected: string
+): Promise<boolean> {
+  const [x, right] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(candidate)),
+    cachedDigest(expected),
   ])
   const left = new Uint8Array(x)
-  const right = new Uint8Array(y)
   let difference = 0
   for (let i = 0; i < left.length; i++) difference |= left[i]! ^ right[i]!
   return difference === 0

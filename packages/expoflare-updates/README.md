@@ -186,14 +186,17 @@ Then pass `signingKey: (env) => env.UPDATES_SIGNING_KEY`. Both PKCS#1 (what `cod
 
 Under `basePath`:
 
-| Route                 | Auth  | What it does                                                                                   |
-| --------------------- | ----- | ---------------------------------------------------------------------------------------------- |
-| `GET /manifest`       | none  | The Expo Updates endpoint. Reads `expo-platform`, `expo-runtime-version`, `expo-channel-name`. |
-| `GET /assets/<hash>`  | none  | A bundle or asset, cached forever.                                                             |
-| `HEAD /assets/<hash>` | none  | Whether the file is there.                                                                     |
-| `PUT /assets/<hash>`  | token | Uploads a file. Rejected unless its SHA-256 is `<hash>`.                                       |
-| `POST /updates`       | token | Publishes an update and switches the channel to it.                                            |
-| `POST /rollback`      | token | Rolls a channel back to an earlier update or to the embedded bundle.                           |
+| Route                  | Auth  | What it does                                                                                   |
+| ---------------------- | ----- | ---------------------------------------------------------------------------------------------- |
+| `GET /health`          | none  | Health check (`{"ok":true}`).                                                                  |
+| `GET /manifest`        | none  | The Expo Updates endpoint. Reads `expo-platform`, `expo-runtime-version`, `expo-channel-name`. |
+| `GET /status`          | token | Returns what a channel currently serves for a runtime version and platform.                    |
+| `GET /assets/<hash>`   | none  | A bundle or asset, edge-cached (`caches.default`) and immutable with `ETag`/`304`.             |
+| `HEAD /assets/<hash>`  | none  | Whether the file is there.                                                                     |
+| `POST /assets/missing` | token | Batch existence check: accepts `{ hashes }` and returns `{ missing }`.                         |
+| `PUT /assets/<hash>`   | token | Uploads a file. Rejected unless its SHA-256 is `<hash>`.                                       |
+| `POST /updates`        | token | Publishes an update and switches the channel to it.                                            |
+| `POST /rollback`       | token | Rolls a channel back to an earlier update or to the embedded bundle.                           |
 
 ## vs. EAS Update
 

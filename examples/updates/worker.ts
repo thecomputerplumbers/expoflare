@@ -18,9 +18,9 @@ const updates = createUpdatesHandler<Env>({
 })
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: unknown): Promise<Response> {
     if (new URL(request.url).pathname.startsWith("/updates/")) {
-      return updates(request, env)
+      return updates(request, env, ctx)
     }
     return new Response("Not found", { status: 404 })
   },

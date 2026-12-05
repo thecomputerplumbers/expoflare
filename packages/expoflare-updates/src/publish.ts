@@ -1,6 +1,7 @@
-import { spawnSync } from "node:child_process"
+import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, rmSync } from "node:fs"
+import { readFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import path from "node:path"
 import type {
@@ -35,6 +36,10 @@ export interface PublishOptions extends Target {
   /** The manifest's `extra.expoClient`. Defaults to `expo config --type public`. */
   expoConfig?: Record<string, unknown>
   log?: (message: string) => void
+}
+
+export interface PublishManyOptions extends Omit<PublishOptions, "platform"> {
+  platforms: readonly Platform[]
 }
 
 export interface RollbackOptions extends Target {
@@ -72,73 +77,165 @@ interface ExportMetadata {
 
 interface LocalAsset extends AssetRecord {
   file: string
+  data?: Buffer
 }
 
-const UPLOADS_AT_ONCE = 6
+const UPLOADS_AT_ONCE = 12
 const UPLOAD_ATTEMPTS = 3
+const MISSING_CHUNK_SIZE = 1000
 
 /** Exports the app for one platform and publishes it to a channel. */
 export async function publish(options: PublishOptions): Promise<UpdateRecord> {
-  const root = path.resolve(options.root ?? ".")
-  const distDir = path.resolve(
-    root,
-    options.distDir ??
-      path.join("node_modules", ".cache", "expoflare-updates", options.platform)
-  )
-  const log = options.log ?? (() => {})
+  const [update] = await publishMany({
+    ...options,
+    platforms: [options.platform],
+  })
+  return update!
+}
 
-  const runtimeVersion =
-    options.runtimeVersion ?? resolveRuntimeVersion(root, options.platform)
-  log(`Runtime version: ${runtimeVersion}`)
-
-  if (!options.skipExport) {
-    rmSync(distDir, { recursive: true, force: true })
-    runExpo(
-      root,
-      [
-        "export",
-        "--platform",
-        options.platform,
-        "--output-dir",
-        distDir,
-        ...(options.exportArgs ?? []),
-      ],
-      "inherit"
-    )
+/**
+ * Exports one or more platforms in parallel, deduplicates and uploads missing
+ * assets once, and publishes each platform to the channel.
+ */
+export async function publishMany(
+  options: PublishManyOptions
+): Promise<UpdateRecord[]> {
+  const platforms = [...new Set(options.platforms)]
+  if (platforms.length === 0) {
+    throw new Error("At least one platform is required.")
   }
-  const { launchAsset, assets } = readExport(distDir, options.platform)
-  const expoConfig = options.expoConfig ?? readExpoConfig(root)
+
+  const root = path.resolve(options.root ?? ".")
+  const log = options.log ?? (() => {})
+  const explicitDistDir = options.distDir
+    ? path.resolve(root, options.distDir)
+    : null
+  const distDirFor = (platform: Platform) =>
+    explicitDistDir ??
+    path.resolve(root, "node_modules", ".cache", "expoflare-updates", platform)
+
+  // Resolve runtime versions (and expo config) concurrently; overlap with
+  // `expo export` to eliminate serial CLI boot latency.
+  const runtimeVersionsPromise = Promise.all(
+    platforms.map(async (platform) => {
+      const rv =
+        options.runtimeVersion ??
+        (await resolveRuntimeVersionAsync(root, platform))
+      log(`Runtime version (${platform}): ${rv}`)
+      return [platform, rv] as const
+    })
+  )
+  const expoConfigPromise = options.expoConfig
+    ? Promise.resolve(options.expoConfig)
+    : readExpoConfigAsync(root)
+
+  const exportPromise = options.skipExport
+    ? Promise.resolve()
+    : explicitDistDir && platforms.length > 1
+      ? (async () => {
+          rmSync(explicitDistDir, { recursive: true, force: true })
+          await runExpoAsync(
+            root,
+            [
+              "export",
+              ...platforms.flatMap((platform) => ["--platform", platform]),
+              "--output-dir",
+              explicitDistDir,
+              ...(options.exportArgs ?? []),
+            ],
+            "inherit"
+          )
+        })()
+      : Promise.all(
+          platforms.map(async (platform) => {
+            const targetDir = distDirFor(platform)
+            rmSync(targetDir, { recursive: true, force: true })
+            await runExpoAsync(
+              root,
+              [
+                "export",
+                "--platform",
+                platform,
+                "--output-dir",
+                targetDir,
+                ...(options.exportArgs ?? []),
+              ],
+              "inherit"
+            )
+          })
+        )
+
+  const [runtimeEntries, expoConfig] = await Promise.all([
+    runtimeVersionsPromise,
+    expoConfigPromise,
+    exportPromise,
+  ])
+  const runtimeByPlatform = new Map<Platform, string>(runtimeEntries)
+
+  const exportsByPlatform = await Promise.all(
+    platforms.map(async (platform) => ({
+      platform,
+      ...(await readExportAsync(distDirFor(platform), platform)),
+    }))
+  )
+
+  // Deduplicate assets across platforms so shared images/fonts are only
+  // checked and uploaded once.
+  const uniqueAssets = new Map<string, LocalAsset>()
+  for (const item of exportsByPlatform) {
+    for (const asset of [item.launchAsset, ...item.assets]) {
+      if (!uniqueAssets.has(asset.hash)) {
+        uniqueAssets.set(asset.hash, asset)
+      }
+    }
+  }
+
+  const allUnique = [...uniqueAssets.values()]
+  const missingHashes = await findMissingAssets(allUnique, options)
+  const toUpload = allUnique.filter((asset) => missingHashes.has(asset.hash))
 
   let uploaded = 0
-  const pending = [launchAsset, ...assets]
+  let cursor = 0
+  const workers = Math.min(UPLOADS_AT_ONCE, toUpload.length)
   await Promise.all(
-    Array.from({ length: UPLOADS_AT_ONCE }, async () => {
-      for (let asset = pending.pop(); asset; asset = pending.pop()) {
-        if (await uploadAsset(asset, options)) uploaded++
+    Array.from({ length: workers }, async () => {
+      while (cursor < toUpload.length) {
+        const asset = toUpload[cursor++]!
+        await putAsset(asset, options)
+        asset.data = undefined
+        uploaded++
       }
     })
   )
-  log(
-    `Uploaded ${uploaded} of ${assets.length + 1} files (the rest were there)`
+  // Release cached buffers for assets that were already on the server.
+  for (const asset of allUnique) asset.data = undefined
+
+  log(`Uploaded ${uploaded} of ${allUnique.length} files (the rest were there)`)
+
+  const updates = await Promise.all(
+    exportsByPlatform.map(async ({ platform, launchAsset, assets }) => {
+      const runtimeVersion = runtimeByPlatform.get(platform)!
+      const { update } = await request<{ update: UpdateRecord }>(
+        options,
+        "updates",
+        {
+          channel: options.channel,
+          platform,
+          runtimeVersion,
+          message: options.message,
+          launchAsset: record(launchAsset),
+          assets: assets.map(record),
+          extra: { expoClient: expoConfig },
+        }
+      )
+      log(
+        `Published ${update.id} to ${update.channel} (${update.platform}, runtime ${update.runtimeVersion})`
+      )
+      return update
+    })
   )
 
-  const { update } = await request<{ update: UpdateRecord }>(
-    options,
-    "updates",
-    {
-      channel: options.channel,
-      platform: options.platform,
-      runtimeVersion,
-      message: options.message,
-      launchAsset: record(launchAsset),
-      assets: assets.map(record),
-      extra: { expoClient: expoConfig },
-    }
-  )
-  log(
-    `Published ${update.id} to ${update.channel} (${update.platform}, runtime ${update.runtimeVersion})`
-  )
-  return update
+  return updates
 }
 
 /**
@@ -151,7 +248,8 @@ export async function rollback(options: RollbackOptions): Promise<unknown> {
     channel: options.channel,
     platform: options.platform,
     runtimeVersion:
-      options.runtimeVersion ?? resolveRuntimeVersion(root, options.platform),
+      options.runtimeVersion ??
+      (await resolveRuntimeVersionAsync(root, options.platform)),
     updateId: options.updateId,
   })
 }
@@ -160,7 +258,8 @@ export async function rollback(options: RollbackOptions): Promise<unknown> {
 export async function status(options: StatusOptions): Promise<ChannelStatus> {
   const root = path.resolve(options.root ?? ".")
   const runtimeVersion =
-    options.runtimeVersion ?? resolveRuntimeVersion(root, options.platform)
+    options.runtimeVersion ??
+    (await resolveRuntimeVersionAsync(root, options.platform))
   const params = new URLSearchParams({
     channel: options.channel,
     "runtime-version": runtimeVersion,
@@ -183,6 +282,48 @@ export function readExport(
   distDir: string,
   platform: Platform
 ): { launchAsset: LocalAsset; assets: LocalAsset[] } {
+  const files = readExportMetadata(distDir, platform)
+  return {
+    launchAsset: localAssetSync(
+      path.join(distDir, files.bundle),
+      ".bundle",
+      "application/javascript"
+    ),
+    assets: files.assets.map((asset) =>
+      localAssetSync(
+        path.join(distDir, asset.path),
+        `.${asset.ext}`,
+        CONTENT_TYPES[asset.ext.toLowerCase()] ?? "application/octet-stream"
+      )
+    ),
+  }
+}
+
+async function readExportAsync(
+  distDir: string,
+  platform: Platform
+): Promise<{ launchAsset: LocalAsset; assets: LocalAsset[] }> {
+  const files = readExportMetadata(distDir, platform)
+  const [launchAsset, assets] = await Promise.all([
+    localAssetAsync(
+      path.join(distDir, files.bundle),
+      ".bundle",
+      "application/javascript"
+    ),
+    Promise.all(
+      files.assets.map((asset) =>
+        localAssetAsync(
+          path.join(distDir, asset.path),
+          `.${asset.ext}`,
+          CONTENT_TYPES[asset.ext.toLowerCase()] ?? "application/octet-stream"
+        )
+      )
+    ),
+  ])
+  return { launchAsset, assets }
+}
+
+function readExportMetadata(distDir: string, platform: Platform) {
   const metadataPath = path.join(distDir, "metadata.json")
   if (!existsSync(metadataPath)) {
     throw new Error(
@@ -196,30 +337,37 @@ export function readExport(
   if (!files) {
     throw new Error(`${metadataPath} has no ${platform} export.`)
   }
-  return {
-    launchAsset: localAsset(
-      path.join(distDir, files.bundle),
-      ".bundle",
-      "application/javascript"
-    ),
-    assets: files.assets.map((asset) =>
-      localAsset(
-        path.join(distDir, asset.path),
-        `.${asset.ext}`,
-        CONTENT_TYPES[asset.ext.toLowerCase()] ?? "application/octet-stream"
-      )
-    ),
-  }
+  return files
 }
 
-function localAsset(
+function localAssetSync(
   file: string,
   fileExtension: string,
   contentType: string
 ): LocalAsset {
-  const digest = createHash("sha256").update(readFileSync(file)).digest()
+  const data = readFileSync(file)
+  return buildLocalAsset(file, fileExtension, contentType, data)
+}
+
+async function localAssetAsync(
+  file: string,
+  fileExtension: string,
+  contentType: string
+): Promise<LocalAsset> {
+  const data = await readFile(file)
+  return buildLocalAsset(file, fileExtension, contentType, data)
+}
+
+function buildLocalAsset(
+  file: string,
+  fileExtension: string,
+  contentType: string,
+  data: Buffer
+): LocalAsset {
+  const digest = createHash("sha256").update(data).digest()
   return {
     file,
+    data,
     hash: digest.toString("base64url"),
     key: digest.toString("hex"),
     contentType,
@@ -227,15 +375,76 @@ function localAsset(
   }
 }
 
-const record = ({ file: _file, ...asset }: LocalAsset): AssetRecord => asset
+const record = ({
+  file: _file,
+  data: _data,
+  ...asset
+}: LocalAsset): AssetRecord => asset
 
-/** Uploads a file unless the server has it. Returns whether it uploaded. */
-async function uploadAsset(asset: LocalAsset, target: Target) {
+/**
+ * Determines which assets are not yet stored on the server. Uses the batch
+ * `POST /assets/missing` route when available and falls back to concurrent
+ * `HEAD /assets/:hash` requests for older Workers.
+ */
+async function findMissingAssets(
+  assets: LocalAsset[],
+  target: Target
+): Promise<Set<string>> {
+  if (assets.length === 0) return new Set()
+  const send = target.fetch ?? fetch
+  const url = `${baseUrl(target)}/assets/missing`
+  const missing = new Set<string>()
+
+  for (let i = 0; i < assets.length; i += MISSING_CHUNK_SIZE) {
+    const chunk = assets.slice(i, i + MISSING_CHUNK_SIZE)
+    const response = await withRetry(() =>
+      send(url, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${target.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ hashes: chunk.map((a) => a.hash) }),
+      })
+    )
+    if (response.status === 404) {
+      return findMissingViaHead(assets, target)
+    }
+    if (!response.ok) await fail(response, "POST assets/missing")
+    const body = (await response.json()) as { missing: string[] }
+    for (const hash of body.missing) missing.add(hash)
+  }
+
+  return missing
+}
+
+async function findMissingViaHead(
+  assets: LocalAsset[],
+  target: Target
+): Promise<Set<string>> {
+  const send = target.fetch ?? fetch
+  const base = baseUrl(target)
+  const missing = new Set<string>()
+  let cursor = 0
+  const workers = Math.min(UPLOADS_AT_ONCE, assets.length)
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (cursor < assets.length) {
+        const asset = assets[cursor++]!
+        const head = await withRetry(() =>
+          send(`${base}/assets/${asset.hash}`, { method: "HEAD" })
+        )
+        if (!head.ok) missing.add(asset.hash)
+      }
+    })
+  )
+  return missing
+}
+
+async function putAsset(asset: LocalAsset, target: Target) {
   const send = target.fetch ?? fetch
   const url = `${baseUrl(target)}/assets/${asset.hash}`
-  const head = await withRetry(() => send(url, { method: "HEAD" }))
-  if (head.ok) return false
-  const body = readFileSync(asset.file)
+  const body = asset.data ?? (await readFile(asset.file))
   const response = await withRetry(() =>
     send(url, {
       method: "PUT",
@@ -243,11 +452,10 @@ async function uploadAsset(asset: LocalAsset, target: Target) {
         authorization: `Bearer ${target.token}`,
         "content-type": asset.contentType,
       },
-      body,
+      body: new Uint8Array(body.buffer, body.byteOffset, body.byteLength),
     })
   )
   if (!response.ok) await fail(response, `uploading ${asset.file}`)
-  return true
 }
 
 async function withRetry(send: () => Promise<Response>): Promise<Response> {
@@ -311,7 +519,10 @@ async function fail(response: Response, what: string): Promise<never> {
 }
 
 /** Whatever the project's `runtimeVersion` (a string or a policy) resolves to. */
-function resolveRuntimeVersion(root: string, platform: Platform): string {
+async function resolveRuntimeVersionAsync(
+  root: string,
+  platform: Platform
+): Promise<string> {
   let cli: string
   try {
     cli = createRequire(path.join(root, "package.json")).resolve(
@@ -322,7 +533,7 @@ function resolveRuntimeVersion(root: string, platform: Platform): string {
       `Could not find \`expo-updates\` from ${root}. Install it, or pass --runtime-version.`
     )
   }
-  const output = run(
+  const output = await runAsync(
     [cli, "runtimeversion:resolve", "--platform", platform],
     root
   )
@@ -335,13 +546,19 @@ function resolveRuntimeVersion(root: string, platform: Platform): string {
   return version
 }
 
-function readExpoConfig(root: string): Record<string, unknown> {
+async function readExpoConfigAsync(
+  root: string
+): Promise<Record<string, unknown>> {
   return parseJsonOutput(
-    runExpo(root, ["config", "--json", "--type", "public"], "pipe")
+    await runExpoAsync(root, ["config", "--json", "--type", "public"], "pipe")
   )
 }
 
-function runExpo(root: string, args: string[], stdout: "inherit" | "pipe") {
+function runExpoAsync(
+  root: string,
+  args: string[],
+  stdout: "inherit" | "pipe"
+): Promise<string> {
   let cli: string
   try {
     cli = createRequire(path.join(root, "package.json")).resolve("expo/bin/cli")
@@ -350,25 +567,39 @@ function runExpo(root: string, args: string[], stdout: "inherit" | "pipe") {
       `Could not find the \`expo\` package from ${root}. Is this an Expo project?`
     )
   }
-  return run([cli, ...args], root, stdout)
+  return runAsync([cli, ...args], root, stdout)
 }
 
-function run(
+function runAsync(
   args: string[],
   cwd: string,
   stdout: "inherit" | "pipe" = "pipe"
-): string {
-  const result = spawnSync(process.execPath, args, {
-    cwd,
-    encoding: "utf8",
-    stdio: ["ignore", stdout, "inherit"],
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, {
+      cwd,
+      stdio: ["ignore", stdout, "inherit"],
+    })
+    let collected = ""
+    if (stdout === "pipe" && child.stdout) {
+      child.stdout.setEncoding("utf8")
+      child.stdout.on("data", (chunk: string) => {
+        collected += chunk
+      })
+    }
+    child.on("error", reject)
+    child.on("close", (code) => {
+      if (code !== 0) {
+        reject(
+          new Error(
+            `${path.basename(args[0]!)} ${args[1]} failed with exit code ${code}`
+          )
+        )
+        return
+      }
+      resolve(collected)
+    })
   })
-  if (result.status !== 0) {
-    throw new Error(
-      `${path.basename(args[0]!)} ${args[1]} failed with exit code ${result.status}`
-    )
-  }
-  return result.stdout ?? ""
 }
 
 /** The JSON a CLI printed, skipping any log lines before it. */
