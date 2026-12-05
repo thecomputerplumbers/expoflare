@@ -47,7 +47,7 @@ jobs:
       id-token: write # npm trusted publishing (OIDC) and provenance
     steps:
       - uses: useblacksmith/checkout@v1
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@v5.1.1
       - run: pnpm install --frozen-lockfile
       - run: mise run check
       # Publishing is idempotent: a version already on npm is skipped, so a
