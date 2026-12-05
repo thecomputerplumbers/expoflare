@@ -13,7 +13,7 @@
     "r2"
   ],
   "bin": {
-    "expoflare-updates": "./dist/cli.js"
+    "expoflare-updates": "dist/cli.js"
   },
   "exports": {
     ".": {
