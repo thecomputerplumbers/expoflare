@@ -1,9 +1,14 @@
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, rmSync } from "node:fs"
 import { createRequire } from "node:module"
 import path from "node:path"
-import type { AssetRecord, Platform, UpdateRecord } from "./protocol.ts"
+import type {
+  AssetRecord,
+  ChannelPointer,
+  Platform,
+  UpdateRecord,
+} from "./protocol.ts"
 
 interface Target {
   /** Where the handler is mounted, e.g. `https://example.com/updates`. */
@@ -41,6 +46,20 @@ export interface RollbackOptions extends Target {
   updateId?: string
 }
 
+export interface StatusOptions extends Target {
+  platform: Platform
+  channel: string
+  root?: string
+  runtimeVersion?: string
+}
+
+export interface ChannelStatus {
+  channel: string
+  runtimeVersion: string
+  platform: Platform
+  current: ChannelPointer | null
+}
+
 /** What `expo export` writes to `metadata.json`. */
 interface ExportMetadata {
   fileMetadata?: Partial<
@@ -56,6 +75,7 @@ interface LocalAsset extends AssetRecord {
 }
 
 const UPLOADS_AT_ONCE = 6
+const UPLOAD_ATTEMPTS = 3
 
 /** Exports the app for one platform and publishes it to a channel. */
 export async function publish(options: PublishOptions): Promise<UpdateRecord> {
@@ -72,6 +92,7 @@ export async function publish(options: PublishOptions): Promise<UpdateRecord> {
   log(`Runtime version: ${runtimeVersion}`)
 
   if (!options.skipExport) {
+    rmSync(distDir, { recursive: true, force: true })
     runExpo(
       root,
       [
@@ -135,6 +156,28 @@ export async function rollback(options: RollbackOptions): Promise<unknown> {
   })
 }
 
+/** Reads what a channel currently serves for one runtime version and platform. */
+export async function status(options: StatusOptions): Promise<ChannelStatus> {
+  const root = path.resolve(options.root ?? ".")
+  const runtimeVersion =
+    options.runtimeVersion ?? resolveRuntimeVersion(root, options.platform)
+  const params = new URLSearchParams({
+    channel: options.channel,
+    "runtime-version": runtimeVersion,
+    platform: options.platform,
+  })
+  const response = await (options.fetch ?? fetch)(
+    `${baseUrl(options)}/status?${params.toString()}`,
+    {
+      headers: {
+        authorization: `Bearer ${options.token}`,
+      },
+    }
+  )
+  if (!response.ok) await fail(response, "GET status")
+  return (await response.json()) as ChannelStatus
+}
+
 /** Reads the bundle and assets of one platform from an `expo export`. */
 export function readExport(
   distDir: string,
@@ -190,19 +233,49 @@ const record = ({ file: _file, ...asset }: LocalAsset): AssetRecord => asset
 async function uploadAsset(asset: LocalAsset, target: Target) {
   const send = target.fetch ?? fetch
   const url = `${baseUrl(target)}/assets/${asset.hash}`
-  const head = await send(url, { method: "HEAD" })
+  const head = await withRetry(() => send(url, { method: "HEAD" }))
   if (head.ok) return false
-  const response = await send(url, {
-    method: "PUT",
-    headers: {
-      authorization: `Bearer ${target.token}`,
-      "content-type": asset.contentType,
-    },
-    body: readFileSync(asset.file),
-  })
+  const body = readFileSync(asset.file)
+  const response = await withRetry(() =>
+    send(url, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${target.token}`,
+        "content-type": asset.contentType,
+      },
+      body,
+    })
+  )
   if (!response.ok) await fail(response, `uploading ${asset.file}`)
   return true
 }
+
+async function withRetry(send: () => Promise<Response>): Promise<Response> {
+  let lastError: unknown
+  for (let attempt = 0; attempt < UPLOAD_ATTEMPTS; attempt++) {
+    try {
+      const response = await send()
+      if (
+        (response.status === 429 || response.status >= 500) &&
+        attempt + 1 < UPLOAD_ATTEMPTS
+      ) {
+        await sleep(150 * (attempt + 1))
+        continue
+      }
+      return response
+    } catch (error) {
+      lastError = error
+      if (attempt + 1 < UPLOAD_ATTEMPTS) {
+        await sleep(150 * (attempt + 1))
+        continue
+      }
+      throw lastError
+    }
+  }
+  throw lastError
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function request<T>(
   target: Target,
