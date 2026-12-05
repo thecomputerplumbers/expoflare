@@ -2,19 +2,22 @@
 import { readFileSync } from "node:fs"
 import { parseArgs } from "node:util"
 import { PLATFORMS, type Platform } from "./protocol.ts"
-import { publish, rollback } from "./publish.ts"
+import { publish, rollback, status } from "./publish.ts"
 
 const HELP = `expoflare-updates: self-hosted Expo updates on Cloudflare Workers
 
 Usage
-  expoflare-updates publish --channel <name> --platform <ios|android|all> [options] [-- <expo export args>]
+  expoflare-updates publish  --channel <name> --platform <ios|android|all> [options] [-- <expo export args>]
   expoflare-updates rollback --channel <name> --platform <ios|android|all> [--to <update id>] [options]
+  expoflare-updates status   --channel <name> --platform <ios|android|all> [options]
 
 publish runs \`expo export\` for the platform, uploads what the server doesn't
 have, and makes the new update what the channel serves.
 
 rollback serves an earlier update again (--to), or sends apps back to the
 bundle embedded in their build.
+
+status prints what a channel currently serves for a runtime version and platform.
 
 Options
   --url <url>               Where the handler is mounted (or EXPOFLARE_UPDATES_URL)
@@ -63,7 +66,7 @@ if (values.help || !command) {
 const log = (message: string) => console.log(`[expoflare-updates] ${message}`)
 
 try {
-  if (command !== "publish" && command !== "rollback") {
+  if (command !== "publish" && command !== "rollback" && command !== "status") {
     throw new Error(`Unknown command: ${command}\n\n${HELP}`)
   }
   const target = {
@@ -87,13 +90,29 @@ try {
         exportArgs: rest,
         log,
       })
-    } else {
+    } else if (command === "rollback") {
       await rollback({ ...target, platform, updateId: values.to })
       log(
         values.to
           ? `${target.channel} (${platform}) serves ${values.to} again`
           : `${target.channel} (${platform}) rolls back to the embedded bundle`
       )
+    } else {
+      const current = await status({ ...target, platform })
+      if (!current.current) {
+        log(
+          `${current.channel} (${platform}, runtime ${current.runtimeVersion}): no update published`
+        )
+      } else if (current.current.type === "rollBackToEmbedded") {
+        log(
+          `${current.channel} (${platform}, runtime ${current.runtimeVersion}): rollBackToEmbedded (${current.current.commitTime})`
+        )
+      } else {
+        const u = current.current.update
+        log(
+          `${current.channel} (${platform}, runtime ${current.runtimeVersion}): ${u.id} (${u.createdAt})${u.message ? ` — ${u.message}` : ""}`
+        )
+      }
     }
   }
 } catch (error) {

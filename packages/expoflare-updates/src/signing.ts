@@ -38,8 +38,11 @@ function importPrivateKey(pem: string): Promise<CryptoKey> {
  * PKCS#1 key (`BEGIN RSA PRIVATE KEY`), so that form is wrapped here.
  */
 export function pkcs8FromPem(pem: string): Uint8Array<ArrayBuffer> {
+  const normalized = pem.replace(/\\n/g, "\n").trim()
   const match =
-    /-----BEGIN ((?:RSA )?PRIVATE KEY)-----([\s\S]+?)-----END \1-----/.exec(pem)
+    /-----BEGIN ((?:RSA )?PRIVATE KEY)-----([\s\S]+?)-----END \1-----/.exec(
+      normalized
+    )
   if (!match) {
     throw new Error(
       "The signing key must be a PEM private key (PKCS#8 or RSA PKCS#1)."

@@ -105,7 +105,12 @@ export function createUpdatesHandler<Env = unknown>(
 async function dispatch(route: string, cx: Context): Promise<Response> {
   const method = cx.request.method
 
+  if (route === "health" && method === "GET") return json(200, { ok: true })
   if (route === "manifest" && method === "GET") return serveManifest(cx)
+  if (route === "status" && method === "GET" && cx.publishToken) {
+    await authorize(cx)
+    return serveStatus(cx)
+  }
 
   if (route.startsWith("assets/")) {
     const hash = route.slice("assets/".length)
@@ -234,6 +239,24 @@ async function signed(
   }
 }
 
+async function serveStatus(cx: Context): Promise<Response> {
+  const { url } = cx
+  const platform = parsePlatform(url.searchParams.get("platform"))
+  const runtimeVersion = parseName(
+    url.searchParams.get("runtime-version"),
+    "runtime version"
+  )
+  const channel = parseName(
+    url.searchParams.get("channel") ?? cx.defaultChannel,
+    "channel"
+  )
+  const current = await readJson<ChannelPointer>(
+    cx.storage,
+    channelKey(channel, runtimeVersion, platform)
+  )
+  return json(200, { channel, runtimeVersion, platform, current })
+}
+
 async function serveAsset(hash: string, cx: Context): Promise<Response> {
   const object = await cx.storage.get(assetKey(hash))
   if (!object) throw error(404, "Not found")
@@ -242,6 +265,7 @@ async function serveAsset(hash: string, cx: Context): Promise<Response> {
       "content-type": object.contentType ?? "application/octet-stream",
       // Content-addressed, so it never changes.
       "cache-control": "public, max-age=31536000, immutable",
+      etag: `"${hash}"`,
     },
   })
 }
@@ -264,6 +288,13 @@ async function publishUpdate(cx: Context): Promise<Response> {
   const runtimeVersion = parseName(input.runtimeVersion, "runtime version")
   const platform = parsePlatform(input.platform)
   const channel = parseName(input.channel, "channel")
+  const launchAsset = parseAsset(input.launchAsset)
+  if (!(await hasObject(cx.storage, assetKey(launchAsset.hash)))) {
+    throw error(
+      400,
+      `Launch asset ${launchAsset.hash} must be uploaded before publishing.`
+    )
+  }
   const update: UpdateRecord = {
     id: crypto.randomUUID(),
     createdAt: await nextCommitTime(cx, channel, runtimeVersion, platform),
@@ -271,7 +302,7 @@ async function publishUpdate(cx: Context): Promise<Response> {
     platform,
     channel,
     message: typeof input.message === "string" ? input.message : undefined,
-    launchAsset: parseAsset(input.launchAsset),
+    launchAsset,
     assets: Array.isArray(input.assets) ? input.assets.map(parseAsset) : [],
     metadata: isRecord(input.metadata)
       ? Object.fromEntries(

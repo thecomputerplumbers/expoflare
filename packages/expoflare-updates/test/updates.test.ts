@@ -12,7 +12,7 @@ import {
   type UpdatesHandlerOptions,
   type UpdatesStorage,
 } from "../src/index.ts"
-import { publish, rollback } from "../src/publish.ts"
+import { publish, rollback, status } from "../src/publish.ts"
 
 const BASE = "https://app.example/updates"
 const TOKEN = "publish-secret"
@@ -452,4 +452,96 @@ test("r2 and kv adapters keep content types and honor the prefix", async () => {
       assert.equal(await storage.has("assets/y"), false, name)
     }
   }
+})
+
+test("serves health and authenticated channel status, and rejects missing launchAsset", async () => {
+  const { send, publishExport, target } = server()
+
+  const health = await send(`${BASE}/health`)
+  assert.equal(health.status, 200)
+  assert.deepEqual(await health.json(), { ok: true })
+
+  assert.equal(
+    (
+      await send(
+        `${BASE}/status?channel=production&platform=ios&runtime-version=1.0.0`
+      )
+    ).status,
+    401
+  )
+
+  const before = await status(target)
+  assert.equal(before.current, null)
+
+  const missingPublish = await send(`${BASE}/updates`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${TOKEN}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      channel: "production",
+      platform: "ios",
+      runtimeVersion: "1.0.0",
+      launchAsset: {
+        hash: sha256("never-uploaded", "base64url"),
+        key: sha256("never-uploaded", "hex"),
+        contentType: "application/javascript",
+      },
+      assets: [],
+    }),
+  })
+  assert.equal(missingPublish.status, 400)
+
+  const update = await publishExport()
+  const after = await status(target)
+  assert.equal(after.current?.type, "update")
+  assert.equal(
+    after.current?.type === "update" ? after.current.update.id : null,
+    update.id
+  )
+})
+
+test("accepts escaped newline PEM signing keys and retries transient asset upload 503s", async () => {
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+  })
+  const escapedPem = privateKey
+    .export({ type: "pkcs8", format: "pem" })
+    .toString()
+    .replaceAll("\n", "\\n")
+  const { send, manifest, target } = server({ signingKey: escapedPem })
+
+  let putAttempts = 0
+  const flakyFetch: typeof fetch = async (input, init) => {
+    if (init?.method === "PUT" && putAttempts++ === 0) {
+      return new Response("busy", { status: 503 })
+    }
+    return send(input, init)
+  }
+
+  await publish({
+    ...target,
+    fetch: flakyFetch,
+    distDir: exportDir(),
+    skipExport: true,
+    expoConfig: { name: "Example", slug: "example" },
+  })
+  assert.ok(putAttempts >= 2, "retried after initial 503")
+
+  const part = (
+    await parts(
+      await manifest({ "expo-expect-signature": 'sig, keyid="main"' })
+    )
+  ).manifest
+  assert.ok(part)
+  const sig = /^sig="([^"]+)", keyid="main"$/.exec(
+    part.headers["expo-signature"] ?? ""
+  )?.[1]
+  assert.ok(sig)
+  assert.ok(
+    createVerify("RSA-SHA256")
+      .update(part.body)
+      .verify(publicKey, sig, "base64")
+  )
 })
