@@ -14,7 +14,7 @@
     "oxfmt": "^0.81.0",
     "oxlint": "^1.96.0"
   },
-  "packageManager": "pnpm@12.5.1",
+  "packageManager": "pnpm@12.26.0",
   "engines": {
     "node": ">=22"
   }
